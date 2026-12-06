@@ -34,7 +34,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-__version__ = "1.3.3"
+__version__ = "1.3.4"
 
 log = logging.getLogger("pqs-guard")
 
@@ -166,6 +166,8 @@ class State:
         self.last_change = data.get("last_change", 0.0)
         self.history = data.get("history", [])  # [{t, reason, old, new, ok}]
         self.settings = {k: v for k, v in data.get("settings", {}).items() if k in TUNABLE}
+        self.ddns_ip = data.get("ddns_ip")  # 最近一次确认 DDNS 已指向的 IP
+        self.ddns_checked = 0.0  # 最近一次向 DDNS 服务确认的时间（不持久化，重启后先校对一次）
 
     def apply_settings(self):
         """Telegram 里改过的设置覆盖配置文件里的值"""
@@ -182,7 +184,8 @@ class State:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps({"auto": self.auto, "last_change": self.last_change,
-                                       "settings": self.settings, "history": self.history[-100:]},
+                                       "settings": self.settings, "ddns_ip": self.ddns_ip,
+                                       "history": self.history[-100:]},
                                       ensure_ascii=False, indent=1))
             tmp.replace(self.path)
         except Exception as e:
@@ -384,36 +387,83 @@ def fmt_report(r, ts=None):
 # ───────────────────────────── DDNS ─────────────────────────────
 
 async def update_ddns(ip):
+    """返回 (ok, changed, msg)：ok=DDNS 已指向 ip，changed=本次确实改了记录"""
+    ok, changed, msg = await _update_ddns(ip)
+    if ok:
+        ST.ddns_ip, ST.ddns_checked = ip, time.time()
+        ST.save()
+    return ok, changed, msg
+
+
+async def _update_ddns(ip):
     if CFG.ddns_mode == "none":
-        return "未配置 DDNS"
+        return False, False, "未配置 DDNS"
     try:
         async with http_client(20) as c:
             if CFG.ddns_mode == "url":
                 r = await c.get(CFG.ddns_url.replace("{ip}", ip))
-                return f"DDNS URL 返回 {r.status_code}: {r.text.strip()[:100]}"
+                return (r.status_code < 400, True,
+                        f"DDNS URL 返回 {r.status_code}: {r.text.strip()[:100]}")
 
             api = "https://api.cloudflare.com/client/v4"
             h = ({"Authorization": f"Bearer {CFG.cf_token}"} if CFG.cf_token
                  else {"X-Auth-Email": CFG.cf_email, "X-Auth-Key": CFG.cf_key})
             z = (await c.get(f"{api}/zones", params={"name": CFG.cf_zone}, headers=h)).json()
             if not z.get("success") or not z["result"]:
-                return f"Cloudflare 找不到 zone {CFG.cf_zone}: {z.get('errors')}"
+                return False, False, f"Cloudflare 找不到 zone {CFG.cf_zone}: {z.get('errors')}"
             zid = z["result"][0]["id"]
             ZONE_NS[:] = z["result"][0].get("name_servers") or []
             rec = (await c.get(f"{api}/zones/{zid}/dns_records",
                                params={"type": "A", "name": CFG.cf_record}, headers=h)).json()
             if not rec.get("success") or not rec["result"]:
-                return f"Cloudflare 找不到 A 记录 {CFG.cf_record}: {rec.get('errors')}"
+                return False, False, f"Cloudflare 找不到 A 记录 {CFG.cf_record}: {rec.get('errors')}"
             rid, cur = rec["result"][0]["id"], rec["result"][0]["content"]
             if cur == ip:
-                return f"{CFG.cf_record} 已是 {ip}"
+                return True, False, f"{CFG.cf_record} 已是 {ip}"
             res = (await c.patch(f"{api}/zones/{zid}/dns_records/{rid}",
                                  json={"content": ip, "ttl": 60}, headers=h)).json()
             if res.get("success"):
-                return f"{CFG.cf_record}: {cur} → {ip}"
-            return f"Cloudflare 更新失败: {res.get('errors')}"
+                return True, True, f"{CFG.cf_record}: {cur} → {ip}"
+            return False, False, f"Cloudflare 更新失败: {res.get('errors')}"
     except Exception as e:
-        return f"DDNS 更新异常: {e}"
+        return False, False, f"DDNS 更新异常: {e}"
+
+
+DDNS_RECHECK = 3600  # Cloudflare 模式下即使 IP 没变，也每小时核对一次记录（防止被手动改动）
+_DDNS_FAIL_NOTIFIED = {"msg": "", "t": 0.0}
+
+
+async def ddns_watch(app, ip):
+    """监控循环每轮调用：公网 IP 与 DDNS 不一致时自动同步（覆盖面板外换 IP、上次同步失败等情况）"""
+    if CFG.ddns_mode == "none" or not ip:
+        return
+    if CHANGE_LOCK is not None and CHANGE_LOCK.locked():
+        return  # 换 IP 流程会自己同步
+    if ip == ST.ddns_ip and (CFG.ddns_mode != "cloudflare"
+                             or time.time() - ST.ddns_checked < DDNS_RECHECK):
+        return
+    if ip != ST.ddns_ip:
+        # IP 刚变时再确认一次，避免某个 IP 查询源偶发返回异常值
+        await asyncio.sleep(3)
+        if await get_public_ip() != ip:
+            return
+    prev = ST.ddns_ip
+    ok, changed, msg = await update_ddns(ip)
+    log.info("DDNS 校对 ip=%s ok=%s changed=%s %s", ip, ok, changed, msg)
+    if ok:
+        _DDNS_FAIL_NOTIFIED["msg"] = ""
+        # url 模式首次启动无从得知旧值，不打扰；cloudflare 模式 changed 说明记录确实是旧的
+        if changed and (prev or CFG.ddns_mode == "cloudflare"):
+            dns_ok = await verify_dns(ip)
+            dns_line = {True: "　✅ Cloudflare 已生效", False: "　⏳ Cloudflare 生效中", None: ""}[dns_ok]
+            await notify(app, f"🔗 <b>{html.escape(CFG.server_name)}</b> DDNS 与公网 IP 不一致，已自动同步\n"
+                              f"当前 IP: <code>{ip}</code>\n"
+                              f"{html.escape(msg)}{dns_line}", markup=panel_kb())
+    elif (msg != _DDNS_FAIL_NOTIFIED["msg"] or time.time() - _DDNS_FAIL_NOTIFIED["t"] > 3600):
+        _DDNS_FAIL_NOTIFIED.update(msg=msg, t=time.time())
+        await notify(app, f"⚠️ <b>DDNS 同步失败</b>（下轮检测会自动重试）\n"
+                          f"当前 IP: <code>{ip}</code>\n<code>{html.escape(msg)}</code>",
+                     markup=panel_kb())
 
 
 ZONE_NS = []  # Cloudflare 权威 DNS 服务器，更新 DDNS 时从 API 获取
@@ -747,8 +797,10 @@ async def change_ip(app, reason, manual=False):
 
         entry.update(new=new_ip, ok=True)
         ST.save()
-        ddns = await update_ddns(new_ip)
-        dns_ok = await verify_dns(new_ip)
+        ddns_ok, _, ddns = await update_ddns(new_ip)
+        dns_ok = await verify_dns(new_ip) if ddns_ok else None
+        if not ddns_ok and CFG.ddns_mode != "none":
+            ddns += "（下轮检测会自动重试）"
         report = await run_checks()
         dns_line = {True: "　✅ Cloudflare 已生效", False: "　⏳ Cloudflare 生效中", None: ""}[dns_ok]
         tip = ""
@@ -786,6 +838,10 @@ async def monitor_loop(app):
                 fails["probe"] = 0
             log.info("检测 ip=%s gfw=%s nf=%s probe=%s fails=%s",
                      r["ip"], g["state"], n["state"], pv["state"], fails)
+            try:
+                await ddns_watch(app, r["ip"])
+            except Exception:
+                log.exception("DDNS 校对异常")
 
             if pv["state"] == "partial":
                 key = pv["detail"]
@@ -965,7 +1021,8 @@ async def do_ddns():
     ip = await get_public_ip()
     if not ip:
         return "❌ 获取公网 IP 失败"
-    return "🌐 " + html.escape(await update_ddns(ip))
+    _, _, msg = await update_ddns(ip)
+    return "🌐 " + html.escape(msg)
 
 
 # ── 命令 ──
