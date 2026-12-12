@@ -34,7 +34,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-__version__ = "1.3.7"
+__version__ = "1.3.8"
 
 log = logging.getLogger("pqs-guard")
 
@@ -341,13 +341,6 @@ async def _skip():
     return {"state": "skip", "ok": None, "detail": "未启用"}
 
 
-def _gfw_text(g):
-    cn = g.get("cn") or {}
-    reach = f" · 国内 {_reach(cn)}/{len(cn)} 可达" if cn else ""
-    return {"ok": "✅ 正常", "blocked": "🚫 被墙", "unknown": "❔ 无法判断",
-            "skip": "➖ 未启用"}[g["state"]] + reach
-
-
 def _ddns_text():
     if CFG.ddns_mode == "cloudflare":
         return CFG.cf_record
@@ -356,80 +349,106 @@ def _ddns_text():
     return ""
 
 
-# ── 状态显示：一行一个结论，只有出问题的项才展开说明 ──
+# ── 状态显示 ──
+# Telegram 用比例字体，靠空格对不齐。所以每一行都是「emoji + 两个汉字 + 全角空格 + 值」，
+# 前缀宽度一样，值自然上下对齐。状态图标也只用 ✅ ❌ ⚠️ 🚫 ❔ ⏳ 💤 这类标准彩色 emoji，宽度一致。
 
-def _chips(r, pv=None):
-    """墙 ✅　Netflix ✅ TW　探针 ✅"""
-    g, n = r["gfw"], r["nf"]
+def row(icon, label, value):
+    return f"{icon} {label}　{value}"
+
+
+def card(lines):
+    return "<blockquote>" + "\n".join(lines) + "</blockquote>"
+
+
+def _gfw_val(g):
+    cn = g.get("cn") or {}
+    return {"ok": "✅ 正常", "blocked": f"🚫 国内 {_reach(cn)}/{len(cn)} 可达",
+            "unknown": "❔ 无法判断"}.get(g["state"], "➖ 未启用")
+
+
+def _nf_val(n):
+    st, region = n["state"], n.get("region", "")
+    if st == "full":
+        return f"✅ 全解锁 · {region}"
+    if st == "originals":
+        return ("✅" if n.get("ok") else "⚠️") + f" 仅自制剧 · {region}"
+    if st == "none":
+        return "❌ " + html.escape(n["detail"])
+    return "❔ 检测失败"
+
+
+def _probe_val(pv):
+    st, per = pv["state"], pv["per"]
+    if st == "grace":
+        return "⏳ " + html.escape(pv["detail"])
+    if st == "wait":
+        return "⏳ 等待首次上报"
+    if st == "silent":
+        return "💤 全部失联"
+    names = [html.escape(k) for k in per]
+    if all(v == "ok" for v in per.values()):
+        return "✅ " + " · ".join(names)
+    icon = {"ok": "✅", "fail": "❌", "mixed": "⚠️", "offline": "💤"}
+    head = "❌" if st == "blocked" else "⚠️"
+    return head + " " + " · ".join(f"{html.escape(k)}{icon[v]}" for k, v in per.items())
+
+
+def check_rows(r, pv=None):
+    """被墙 / 奈飞 / 探针 三行，未启用的不显示"""
     pv = pv or probe_verdict()
     out = []
-    if g["state"] != "skip":
-        out.append("墙 " + {"ok": "✅", "blocked": "🚫", "unknown": "❔"}[g["state"]])
-    st, region = n["state"], n.get("region", "")
-    if st != "skip":
-        out.append("Netflix " + {
-            "full": f"✅ {region}",
-            "originals": ("✅" if n.get("ok") else "⚠️") + f" 仅自制剧 {region}",
-            "none": "❌",
-        }.get(st, "❔"))
+    if r["gfw"]["state"] != "skip":
+        out.append(row("🧱", "被墙", _gfw_val(r["gfw"])))
+    if r["nf"]["state"] != "skip":
+        out.append(row("🎬", "奈飞", _nf_val(r["nf"])))
     if pv["state"] != "skip":
-        per = pv["per"]
-        if pv["state"] in ("grace", "wait"):
-            out.append("探针 ⏳")
-        elif pv["state"] == "silent":
-            out.append("探针 ⚪ 失联")
-        elif all(v == "ok" for v in per.values()):
-            out.append("探针 ✅")
-        else:
-            icon = {"ok": "✅", "fail": "❌", "mixed": "⚠️", "offline": "⚪"}
-            out.append("探针 " + " ".join(f"{html.escape(k)}{icon[v]}" for k, v in per.items()))
-    return "　".join(out)
+        out.append(row("🏠", "探针", _probe_val(pv)))
+    return out
 
 
 def _status(r, pv):
-    """(圆点, 结论, 需要展开的说明)"""
     g, n = r["gfw"], r["nf"]
     if g["state"] == "blocked":
-        return "🔴", "IP 被墙", f"国内目标 0/{len(g.get('cn') or {})} 可达"
+        return "🔴", "IP 被墙"
     if pv["state"] == "blocked":
-        return "🔴", "国内连不上节点", pv["detail"]
+        return "🔴", "国内连不上节点"
     if n.get("ok") is False:
-        return "🟡", "Netflix 不达标", n["detail"]
+        return "🟡", "奈飞不达标"
     if pv["state"] == "silent":
-        return "🟠", "探针失联", "家里断电断网或探针停了，不会因此换 IP"
-    if g["state"] == "unknown":
-        return "⚪", "部分检测失败", g["detail"]
-    if n["state"] == "unknown":
-        return "⚪", "部分检测失败", n["detail"]
+        return "🟠", "探针失联"
+    if g["state"] == "unknown" or n["state"] == "unknown":
+        return "⚪", "部分检测失败"
     if pv["state"] == "partial":
-        return "🟢", "基本正常", pv["detail"]
-    return "🟢", "一切正常", ""
+        return "🟢", "基本正常"
+    return "🟢", "一切正常"
 
 
 def fmt_report(r, ts=None):
     """
-    🟢 TW-TikTok · 一切正常
-    1.168.160.130 · tw.coldshrink.cc
-    墙 ✅　Netflix ✅ TW　探针 ✅
-    自动换 IP 开 · 今日 0/8 · 16:01
+    🟢 TW-TikTok　一切正常
+    ┃ 🌐 地址　1.168.160.130
+    ┃ 🔗 域名　tw.coldshrink.cc
+    ┃ 🧱 被墙　✅ 正常
+    ┃ 🎬 奈飞　✅ 全解锁 · TW
+    ┃ 🏠 探针　✅ 浙江
+    🤖 自动守护 开 · 今日 0/8 · 16:03
     """
     pv = probe_verdict()
-    dot, head, detail = _status(r, pv)
+    dot, head = _status(r, pv)
     ip = r["ip"]
-    addr = f"<code>{ip}</code>" if ip else "IP 获取失败"
+    lines = [row("🌐", "地址", f"<code>{ip}</code>" if ip else "❔ 获取失败")]
     if _ddns_text():
-        addr += f" · {html.escape(_ddns_text())}"
+        dd = html.escape(_ddns_text())
         if ip and ST.ddns_ip and ST.ddns_ip != ip:
-            addr += " ⚠️ 未同步"
+            dd += "　⚠️ 未同步"
+        lines.append(row("🔗", "域名", dd))
+    lines += check_rows(r, pv)
     when = dt.datetime.fromtimestamp(ts or time.time()).strftime("%H:%M")
     auto, man = ST.today_count("auto"), ST.today_count("manual")
-    foot = (f"自动换 IP {'开' if ST.auto else '<b>关</b>'} · 今日 {auto}/{CFG.max_per_day}"
-            + (f" · 手动 {man}" if man else "") + f" · {when}")
-    lines = [f"{dot} <b>{html.escape(CFG.server_name)}</b> · {head}", addr, "", _chips(r, pv)]
-    if detail:
-        lines.append(f"└ {html.escape(detail)}")
-    lines += ["", f"<i>{foot}</i>"]
-    return "\n".join(lines)
+    foot = (f"🤖 自动守护 {'开' if ST.auto else '关'} · 今日 {auto}/{CFG.max_per_day}"
+            + (f" · 手动 {man}" if man else "") + f" · {when} 更新")
+    return f"{dot} <b>{html.escape(CFG.server_name)}</b>　{head}\n{card(lines)}\n<i>{foot}</i>"
 
 
 # ───────────────────────────── DDNS ─────────────────────────────
@@ -505,11 +524,11 @@ async def ddns_watch(app, ip):
             dns_ok = await verify_dns(ip)
             dns_line = {True: "　✅ 已生效", False: "　⏳ 生效中", None: ""}[dns_ok]
             await notify(app, f"🔗 <b>DDNS 已自动同步</b>\n"
-                              f"{html.escape(_ddns_text())} → <code>{ip}</code>{dns_line}")
+                              f"{card([row('🔗', '域名', html.escape(_ddns_text())), row('🌐', '指向', f'<code>{ip}</code>' + dns_line)])}")
     elif (msg != _DDNS_FAIL_NOTIFIED["msg"] or time.time() - _DDNS_FAIL_NOTIFIED["t"] > 3600):
         _DDNS_FAIL_NOTIFIED.update(msg=msg, t=time.time())
-        await notify(app, f"⚠️ <b>DDNS 同步失败</b> · 下轮自动重试\n"
-                          f"<code>{html.escape(msg)}</code>")
+        await notify(app, f"⚠️ <b>DDNS 同步失败</b>　下轮自动重试\n"
+                          f"{card([f'<code>{html.escape(msg)}</code>'])}")
 
 
 ZONE_NS = []  # Cloudflare 权威 DNS 服务器，更新 DDNS 时从 API 获取
@@ -665,41 +684,31 @@ def probe_verdict():
     return {"state": "ok", "per": per, "detail": "正常"}
 
 
-def _probe_text(pv):
-    icon = {"ok": "✅", "fail": "❌", "mixed": "⚠️", "offline": "⚪"}
-    parts = [f"{n} {icon[st]}" + (" 离线" if st == "offline" else "") for n, st in pv["per"].items()]
-    if not parts:
-        parts = ["等待上报"]
-    s = " · ".join(parts)
-    if pv["state"] == "grace":
-        s += f"（{pv['detail']}）"
-    return s
-
-
 def probe_detail_text():
     pv = probe_verdict()
-    rows = ["<b>🏠 家庭探针</b>", ""]
     if not CFG.probes_enabled:
-        rows.append("未启用。在服务器运行 <code>pqs-guard probe</code> 开启。")
-        return "\n".join(rows)
-    rows.append(f"节点端口：<code>{', '.join(map(str, CFG.node_ports))}</code>")
-    rows.append(f"综合判定：{html.escape(pv['detail'])}")
-    rows.append("")
+        return (f"🏠 <b>家庭探针</b>\n{card(['未启用'])}\n"
+                f"<i>在服务器运行 pqs-guard probe 开启</i>")
+    head = {"ok": "✅ 全部正常", "partial": "⚠️ 部分不通", "blocked": "❌ 都连不上",
+            "silent": "💤 全部失联", "grace": "⏳ 刚换 IP", "wait": "⏳ 等待上报"}.get(pv["state"], "")
     now = time.time()
+    blocks = []
+    icon = {"ok": "✅", "fail": "❌", "mixed": "⚠️", "offline": "💤"}
     for name, st in pv["per"].items():
         p = PROBES.get(name)
         if not p:
-            rows.append(f"⚪ <b>{html.escape(name)}</b>　从未上报")
+            blocks.append(f"💤 <b>{html.escape(name)}</b>　从未上报")
             continue
         ago = int(now - p["t"])
-        ago_s = f"{ago}s 前" if ago < 120 else f"{ago // 60} 分钟前"
-        icon = {"ok": "✅", "fail": "❌", "mixed": "⚠️", "offline": "⚪"}[st]
-        ports = " ".join(f"{k}{'✓' if v else '✗'}" for k, v in sorted(p["results"].items()))
-        rows.append(f"{icon} <b>{html.escape(name)}</b>　{ago_s}　测 <code>{p['ip']}</code>\n"
-                    f"　　{html.escape(ports)}　来自 {p['src']}")
-    rows.append("")
-    rows.append(f"<i>超过 {CFG.probe_stale // 60} 分钟没上报算离线；换 IP 后 {CFG.probe_grace // 60} 分钟内不采信</i>")
-    return "\n".join(rows)
+        ago_s = "刚刚" if ago < 60 else f"{ago // 60} 分钟前" if ago < 3600 else f"{ago // 3600} 小时前"
+        ports = " ".join(f"{k} {'✓' if v else '✗'}" for k, v in sorted(p["results"].items()))
+        blocks.append(f"{icon[st]} <b>{html.escape(name)}</b>　{ago_s}\n"
+                      f"{html.escape(ports)} · 来自 <code>{p['src']}</code>")
+    body = "\n\n".join(blocks) or "等待上报"  # 注意：Python 3.9 的 f-string 里不能写反斜杠
+    tip = f"{CFG.probe_stale // 60} 分钟没上报算离线 · 换 IP 后 {CFG.probe_grace // 60} 分钟内不采信"
+    if pv["state"] == "grace":
+        tip = html.escape(pv["detail"]) + f" · {CFG.probe_stale // 60} 分钟没上报算离线"
+    return f"🏠 <b>家庭探针</b>　{head}\n{card([body])}\n<i>{tip}</i>"
 
 
 def _parse_qs(qs):
@@ -829,16 +838,22 @@ async def change_ip(app, reason, manual=False):
                 log.warning("今日自动换 IP 已达上限")
                 return
 
-        why = "手动" if manual else html.escape(reason)
+        why = "手动" if manual else html.escape(reason.split("（")[0])
         old_ip = await get_public_ip() or (LAST or {}).get("r", {}).get("ip") or ST.ddns_ip
         if not old_ip:
             # 不知道旧 IP 就无法判断“换没换成”，而且本机大概率正在断网，不要冒险换
-            await notify(app, f"❌ <b>取消换 IP</b>\n获取不到当前公网 IP\n└ {why}", markup=panel_kb())
+            await notify(app, f"❌ <b>取消换 IP</b>\n{card(['获取不到当前公网 IP'])}\n<i>原因：{why}</i>",
+                         markup=open_kb())
             return
 
-        # 整个流程只用一条消息，进度原地更新
-        def progress(step):
-            return f"🔄 <b>正在换 IP</b> · {step}\n<code>{old_ip}</code> → …\n└ {why}"
+        # 整个流程只用一条消息，像进度清单一样逐项打勾
+        steps = ["调用接口", "等待新 IP"] + (["同步 DDNS"] if CFG.ddns_mode != "none" else []) + ["复检"]
+
+        def progress(cur):
+            i = steps.index(cur)
+            ticks = [("✅" if k < i else "⏳" if k == i else "⬜") + " " + s for k, s in enumerate(steps)]
+            return (f"🔄 <b>正在更换 IP</b>\n{card(ticks)}\n"
+                    f"<i>原来 {old_ip} · 原因：{why}</i>")
 
         msg = await notify(app, progress("调用接口"))
         try:
@@ -861,8 +876,8 @@ async def change_ip(app, reason, manual=False):
         ST.save()
 
         if api_ok is False:
-            await update_msg(app, msg, f"❌ <b>换 IP 失败</b> · 接口调用出错\n"
-                                       f"<code>{html.escape(api_resp)}</code>", panel_kb())
+            await update_msg(app, msg, f"❌ <b>换 IP 失败</b>　接口调用出错\n"
+                                       f"{card([f'<code>{html.escape(api_resp)}</code>'])}", open_kb())
             return
         msg = await update_msg(app, msg, progress("等待新 IP"))
 
@@ -876,8 +891,8 @@ async def change_ip(app, reason, manual=False):
             await asyncio.sleep(10)
 
         if not new_ip:
-            await update_msg(app, msg, f"⚠️ <b>IP 没变</b> · 已调用接口，{CFG.ip_wait}s 内未变化\n"
-                                       f"<code>{html.escape(api_resp)}</code>", panel_kb())
+            await update_msg(app, msg, f"⚠️ <b>IP 没变</b>　已调用接口，{CFG.ip_wait} 秒内未变化\n"
+                                       f"{card([f'<code>{html.escape(api_resp)}</code>'])}", open_kb())
             return
 
         entry.update(new=new_ip, ok=True)
@@ -889,17 +904,19 @@ async def change_ip(app, reason, manual=False):
         msg = await update_msg(app, msg, progress("复检"))
         report = await run_checks()
 
-        lines = [f"✅ <b>已换 IP</b>", f"<code>{old_ip}</code> → <code>{new_ip}</code>", f"└ {why}", ""]
+        lines = [row("📜", "原来", f"<code>{old_ip}</code>"),
+                 row("🌐", "现在", f"<code>{new_ip}</code>")]
         if CFG.ddns_mode != "none":
             state = ("✅ 已生效" if dns_ok else "✅ 已更新" if ddns_ok and dns_ok is None else
-                     "⏳ 生效中" if ddns_ok else "❌ 失败，下轮自动重试")
-            lines.append(f"DDNS {state}")
-        lines.append(_chips(report))
+                     "⏳ 生效中" if ddns_ok else "❌ 同步失败，下轮重试")
+            lines.append(row("🔗", "域名", state))
+        lines += check_rows(report)
+        tail = f"原因：{why}"
         if not ddns_ok and CFG.ddns_mode != "none":
-            lines.append(f"<code>{html.escape(ddns)}</code>")
-        if CFG.ddns_mode != "none":
-            lines += ["", "<i>国内 DNS 可能还缓存旧 IP 几分钟，急用直接连新 IP</i>"]
-        await update_msg(app, msg, "\n".join(lines), panel_kb())
+            tail += f" · {html.escape(ddns)}"
+        elif CFG.ddns_mode != "none":
+            tail += " · 国内 DNS 可能还缓存旧 IP 几分钟，急用直接连新 IP"
+        await update_msg(app, msg, f"✅ <b>IP 已更换</b>\n{card(lines)}\n<i>{tail}</i>", panel_kb())
 
 
 # ───────────────────────────── 自动监控循环 ─────────────────────────────
@@ -914,7 +931,13 @@ async def notify_once(app, key, text, every=3600):
     """同一类提醒每小时最多一次"""
     if time.time() - _PARTIAL_NOTIFIED.get(key, 0) > every:
         _PARTIAL_NOTIFIED[key] = time.time()
-        await notify(app, text, markup=panel_kb())
+        await notify(app, text, markup=open_kb())
+
+
+def alert(icon, title, action, lines, tip=""):
+    """统一的提醒格式：图标 + 粗体标题 + 处理结果，引用块里写原因，最后一行灰色建议"""
+    return (f"{icon} <b>{title}</b>" + (f"　{action}" if action else "") + f"\n{card(lines)}"
+            + (f"\n<i>{tip}</i>" if tip else ""))
 
 async def monitor_loop(app):
     await asyncio.sleep(20)
@@ -956,19 +979,19 @@ async def monitor_loop(app):
                 log.exception("DDNS 校对异常")
 
             if pv["state"] == "partial":
-                await notify_once(app, pv["detail"],
-                                  f"⚠️ <b>线路提醒</b> · 不换 IP\n└ {html.escape(pv['detail'])}\n\n"
-                                  f"<i>只有部分地区不通，多半是运营商线路问题</i>")
+                await notify_once(app, pv["detail"], alert(
+                    "⚠️", "线路提醒", "不换 IP", [html.escape(pv["detail"])],
+                    "只有部分地区不通，多半是运营商线路问题"))
             if node_down:
-                await notify_once(app, "node_down",
-                                  f"⚠️ <b>节点服务没在运行</b> · 不换 IP\n"
-                                  f"└ 本机连不上端口 <code>{', '.join(map(str, node_down))}</code>\n\n"
-                                  f"<i>换 IP 解决不了，请检查 x-ui / xray</i>")
+                await notify_once(app, "node_down", alert(
+                    "🛠️", "节点服务没在运行", "不换 IP",
+                    [f"本机连不上端口 <code>{', '.join(map(str, node_down))}</code>"],
+                    "换 IP 解决不了，请检查 x-ui / xray"))
             if pv["state"] == "silent" and not CFG.probe_silent_change:
-                await notify_once(app, "silent",
-                                  f"⚠️ <b>探针全部失联</b> · 不换 IP\n"
-                                  f"└ 服务器自测被墙：{_gfw_text(g)}\n\n"
-                                  f"<i>可能是家里断电断网，或探针容器停了</i>")
+                await notify_once(app, "silent", alert(
+                    "💤", "探针全部失联", "不换 IP",
+                    [row("🏠", "探针", f"💤 超过 {CFG.probe_stale // 60} 分钟没上报"), row("🧱", "被墙", _gfw_val(g))],
+                    "可能是家里断电断网，或探针容器停了"))
 
             reason = None
             if fails["gfw"] >= CFG.fail_threshold:
@@ -981,15 +1004,15 @@ async def monitor_loop(app):
 
             if reason:
                 if not ST.auto:
-                    await notify(app, f"⚠️ <b>检测到异常</b> · 自动换 IP 已关闭\n└ {html.escape(reason)}\n\n"
-                                      f"<i>需要的话点「🔄 换 IP」手动更换</i>", markup=panel_kb())
+                    await notify(app, alert("⚠️", "检测到异常", "自动守护已关闭", [html.escape(reason)],
+                                            "需要的话点「🔄 换 IP」手动更换"), markup=panel_kb())
                     fails = {"gfw": 0, "nf": 0, "probe": 0}  # 避免每轮都提醒
                 elif ST.today_count("auto") >= CFG.max_per_day:
                     today = dt.date.today().isoformat()
                     if limit_warned != today:
                         limit_warned = today
-                        await notify(app, f"🛑 <b>今日自动换 IP 已达上限</b> · {CFG.max_per_day} 次\n"
-                                          f"└ {html.escape(reason)}\n\n<i>明天自动恢复，或点「🔄 换 IP」手动更换</i>",
+                        await notify(app, alert("🛑", "今日自动换 IP 已达上限", f"{CFG.max_per_day} 次",
+                                                [html.escape(reason)], "明天自动恢复，或点「🔄 换 IP」手动更换"),
                                      markup=panel_kb())
                 else:
                     await change_ip(app, reason)
@@ -1013,23 +1036,25 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,  # 
 
 B = InlineKeyboardButton
 PANEL_BTN = "🏠 控制面板"
-CYCLES = {
+CHOICES = {  # 设置页里直接摆出来的选项
     "interval": [180, 300, 600, 900, 1800],
     "fail_threshold": [1, 2, 3, 5],
     "max_per_day": [3, 5, 8, 12, 20],
 }
-
-
-def _next(cur, opts):
-    return next((o for o in opts if o > cur), opts[0])
+UNIT = {"interval": lambda v: f"{v // 60}分", "fail_threshold": lambda v: f"{v}次",
+        "max_per_day": lambda v: f"{v}次"}
 
 
 def panel_kb():
-    auto = "🟢 自动：开" if ST.auto else "⚪️ 自动：关"
+    auto = "🟢 自动守护：开" if ST.auto else "⚪️ 自动守护：关"
     return InlineKeyboardMarkup([
-        [B("🔍 检测", callback_data="refresh"), B("🔄 换 IP", callback_data="change")],
-        [B(auto, callback_data="auto"), B("⚙️ 更多", callback_data="settings")],
+        [B("🔍 立即检测", callback_data="refresh"), B("🔄 更换 IP", callback_data="change")],
+        [B(auto, callback_data="auto"), B("📂 更多", callback_data="more")],
     ])
+
+
+def open_kb():
+    return InlineKeyboardMarkup([[B("🏠 打开面板", callback_data="home")]])
 
 
 def back_kb(to="home"):
@@ -1041,64 +1066,76 @@ def confirm_kb():
                                   B("✖️ 取消", callback_data="home")]])
 
 
-def settings_kb():
-    on = lambda b: "开" if b else "关"  # noqa: E731
-    top = [B("🌐 同步 DDNS", callback_data="ddns"), B("📜 换 IP 记录", callback_data="history")]
+def more_kb():
+    first = [B("📜 换 IP 记录", callback_data="history")]
     if CFG.probes_enabled:
-        top.append(B("🏠 探针状态", callback_data="probes"))
+        first.append(B("🏠 探针状态", callback_data="probes"))
     return InlineKeyboardMarkup([
-        top,
-        [B(f"🧱 被墙检测：{on(CFG.check_gfw)}", callback_data="s:check_gfw"),
-         B(f"🎬 Netflix 检测：{on(CFG.check_netflix)}", callback_data="s:check_netflix")],
-        [B(f"🎯 解锁要求：{'全解锁' if CFG.nf_require == 'full' else '仅自制剧'}",
-           callback_data="s:nf_require"),
-         B(f"📅 每日上限：{CFG.max_per_day} 次", callback_data="s:max_per_day")],
-        [B(f"⏱ 检测间隔：{CFG.interval // 60} 分钟", callback_data="s:interval"),
-         B(f"🔁 连续失败：{CFG.fail_threshold} 次", callback_data="s:fail_threshold")],
+        first,
+        [B("🌐 同步 DDNS", callback_data="ddns"), B("⚙️ 设置", callback_data="settings")],
         [B("❓ 说明", callback_data="help"), B("◀️ 返回", callback_data="home")],
+    ])
+
+
+def settings_kb():
+    def hdr(t):
+        return [B(f"— {t} —", callback_data="noop")]
+
+    def pick(key):
+        cur = getattr(CFG, key)
+        return [B(f"•{UNIT[key](v)}•" if v == cur else UNIT[key](v), callback_data=f"v:{key}:{v}")
+                for v in CHOICES[key]]
+
+    tick = lambda b: "✅" if b else "⬜"  # noqa: E731
+    full = CFG.nf_require == "full"
+    return InlineKeyboardMarkup([
+        hdr("检测项目"),
+        [B(f"{tick(CFG.check_gfw)} 被墙检测", callback_data="s:check_gfw"),
+         B(f"{tick(CFG.check_netflix)} 奈飞检测", callback_data="s:check_netflix")],
+        [B("•全解锁•" if full else "全解锁", callback_data="v:nf_require:full"),
+         B("•仅自制剧•" if not full else "仅自制剧", callback_data="v:nf_require:originals")],
+        hdr("多久检测一次"), pick("interval"),
+        hdr("连续失败几次才换"), pick("fail_threshold"),
+        hdr("每天最多自动换"), pick("max_per_day"),
+        [B("◀️ 返回", callback_data="more")],
     ])
 
 
 def panel_text():
     if LAST:
         return fmt_report(LAST["r"], LAST["t"])
-    return (f"<b>🖥 {html.escape(CFG.server_name)}</b>\n\n还没有检测结果，点「🔍 检测」")
+    return f"⚪ <b>{html.escape(CFG.server_name)}</b>\n{card(['还没有检测结果'])}\n<i>点「🔍 立即检测」</i>"
 
 
-SETTINGS_TEXT = (
-    "<b>⚙️ 更多设置</b>（点击按钮直接切换）\n\n"
-    "• <b>被墙 / Netflix</b>：关闭后不再因此自动换 IP\n"
-    "• <b>解锁要求</b>：全解锁（含非自制剧）或仅自制剧\n"
-    "• <b>检测间隔 / 连续失败</b>：多久测一次、连续几次异常才换\n"
-    "• <b>每日上限</b>：自动换 IP 每日上限（手动不限）"
-)
+MORE_TEXT = "📂 <b>更多</b>\n<i>换 IP 记录、探针、DDNS 和各项设置</i>"
+SETTINGS_TEXT = ("⚙️ <b>设置</b>\n"
+                 "<blockquote>点按钮立即生效，永久保存\n• 两边带点的是当前值</blockquote>\n"
+                 "<i>奈飞「全解锁」= 能看非自制剧 · 手动换 IP 不受每日上限限制</i>")
 
 HELP_TEXT = (
-    "<b>❓ 说明</b>\n\n"
-    "🔍 <b>检测</b>：查看当前 IP、是否被墙、Netflix 解锁情况\n"
-    "🔄 <b>换 IP</b>：手动换 IP，完成后自动同步 DDNS 并复检\n"
-    "🤖 <b>自动</b>：被墙或 Netflix 不达标时自动换 IP，点击开关\n"
-    "⚙️ <b>更多</b>：同步 DDNS、换 IP 记录、探针状态、各项设置\n\n"
-    "🏠 <b>探针</b>：你家里设备定时连节点端口并上报，能发现只封端口和线路问题。"
-    "全部探针连不上才算被墙；只有一地连不上只提醒不换 IP。\n\n"
-    "<b>被墙判定</b>：国外能通，但国内目标全部连不上，且连续多次。"
-    "「国内 3/4 可达」表示 4 个国内目标连上 3 个，只要有 1 个能连就是正常。\n\n"
-    f"底部「{PANEL_BTN}」按钮随时打开本面板。"
+    "❓ <b>说明</b>\n"
+    "<blockquote>🔍 <b>立即检测</b>　IP、被墙、奈飞、探针\n"
+    "🔄 <b>更换 IP</b>　换完自动同步 DDNS 并复检\n"
+    "🟢 <b>自动守护</b>　被墙、只封端口或奈飞不达标时自动换\n"
+    "📂 <b>更多</b>　记录、探针、DDNS、设置</blockquote>\n"
+    "<blockquote><b>被墙</b>：国外能通、国内目标全部连不上，且连续多次\n"
+    "<b>探针</b>：家里设备连节点端口；都连不上才换，只一地不通只提醒，全部失联也只提醒</blockquote>\n"
+    f"<i>底部「{PANEL_BTN}」随时打开面板</i>"
 )
 
 
 def history_text():
     if not ST.history:
-        return "<b>📜 换 IP 记录</b>\n\n暂无记录"
-    rows = ["<b>📜 最近 10 次换 IP</b>", ""]
+        return f"📜 <b>换 IP 记录</b>\n{card(['暂无记录'])}"
+    items = []
     for h in ST.history[-10:][::-1]:
         mark = "✅" if h["ok"] else "❌"
-        kind = "🖐 手动" if ST.is_manual(h) else "🤖 自动"
-        reason = "" if ST.is_manual(h) else "　" + html.escape(h["reason"])
-        rows.append(f"{mark} <b>{h['t'][5:16].replace('T', ' ')}</b>　{kind}{reason}\n"
-                    f"　　<code>{h['old']}</code> → <code>{h['new'] or '-'}</code>")
-    rows.append(f"\n今日：🤖 自动 {ST.today_count('auto')}/{CFG.max_per_day} 次 · 🖐 手动 {ST.today_count('manual')} 次（不限）")
-    return "\n".join(rows)
+        kind = "🖐️ 手动" if ST.is_manual(h) else "🤖 " + html.escape(h["reason"].split("（")[0])
+        items.append(f"{mark} <b>{h['t'][5:16].replace('T', ' ')}</b>　{kind}\n"
+                     f"<code>{h['old']}</code> → <code>{h['new'] or '失败'}</code>")
+    body = "\n\n".join(items)
+    return (f"📜 <b>最近 {len(items)} 次换 IP</b>\n{card([body])}\n"
+            f"<i>今日 自动 {ST.today_count('auto')}/{CFG.max_per_day} · 手动 {ST.today_count('manual')}</i>")
 
 
 def authorized(fn):
@@ -1137,12 +1174,16 @@ async def send_panel(update: Update, refresh=False):
 
 async def do_ddns():
     if CFG.ddns_mode == "none":
-        return "未配置 DDNS。\n如需配置，在服务器运行 <code>pqs-guard config</code>"
+        return (f"🌐 <b>同步 DDNS</b>\n{card(['未配置 DDNS'])}\n"
+                f"<i>需要的话在服务器运行 pqs-guard config</i>")
     ip = await get_public_ip()
     if not ip:
-        return "❌ 获取公网 IP 失败"
-    _, _, msg = await update_ddns(ip)
-    return "🌐 " + html.escape(msg)
+        return f"🌐 <b>同步 DDNS</b>　❌ 失败\n{card(['获取不到当前公网 IP'])}"
+    ok, changed, msg = await update_ddns(ip)
+    if not ok:
+        return f"🌐 <b>同步 DDNS</b>　❌ 失败\n{card([f'<code>{html.escape(msg)}</code>'])}"
+    return (f"🌐 <b>同步 DDNS</b>　{'✅ 已更新' if changed else '✅ 已是最新'}\n"
+            f"{card([row('🔗', '域名', html.escape(_ddns_text())), row('🌐', '指向', f'<code>{ip}</code>')])}")
 
 
 # ── 命令 ──
@@ -1200,9 +1241,10 @@ async def cmd_settings(update: Update, ctx):
 
 
 def confirm_text():
-    ip = LAST["r"]["ip"] if LAST else "未知"
-    return (f"<b>🔄 确定更换 IP？</b>\n\n当前 IP：<code>{ip}</code>\n"
-            "换 IP 期间网络会中断片刻，进度会单独推送。")
+    ip = (LAST or {}).get("r", {}).get("ip") or "未知"
+    return (f"🔄 <b>确定更换 IP？</b>\n"
+            f"{card([row('🌐', '当前', f'<code>{ip}</code>'), row('⏱️', '影响', '网络中断约 1 分钟')])}\n"
+            f"<i>进度会在下一条消息里实时更新</i>")
 
 
 # ── 按钮 ──
@@ -1215,42 +1257,50 @@ async def on_button(update: Update, ctx):
     if d == "change_yes" and CHANGE_LOCK is not None and CHANGE_LOCK.locked():
         await q.answer("已有换 IP 任务在进行，请稍候", show_alert=True)
         return
+    if d == "noop":  # 设置页的分组小标题
+        await q.answer()
+        return
     await q.answer()
 
     if d == "home":
         await safe_edit(q, panel_text(), panel_kb())
     elif d == "refresh":
-        await safe_edit(q, panel_text() + "\n\n⏳ <b>正在检测，约 10-20 秒…</b>")
+        await safe_edit(q, panel_text() + "\n⏳ <b>正在检测，约 10-20 秒…</b>")
         await run_checks()
         await safe_edit(q, panel_text(), panel_kb())
     elif d == "change":
         await safe_edit(q, confirm_text(), confirm_kb())
     elif d == "change_yes":
-        await safe_edit(q, "🔄 <b>已开始更换 IP</b>\n\n进度和结果会单独推送到这里。", back_kb())
+        await safe_edit(q, f"🔄 <b>已开始更换 IP</b>\n<i>进度见下一条消息</i>", open_kb())
         ctx.application.create_task(change_ip(ctx.application, "手动更换", manual=True))
     elif d == "auto":
         ST.auto = not ST.auto
         ST.save()
         await safe_edit(q, panel_text(), panel_kb())
+    elif d == "more":
+        await safe_edit(q, MORE_TEXT, more_kb())
     elif d == "ddns":
-        await safe_edit(q, "⏳ 正在同步 DDNS…")
-        await safe_edit(q, await do_ddns(), back_kb("settings"))
+        await safe_edit(q, "🌐 <b>同步 DDNS</b>\n<i>⏳ 正在同步…</i>")
+        await safe_edit(q, await do_ddns(), back_kb("more"))
     elif d == "history":
-        await safe_edit(q, history_text(), back_kb("settings"))
+        await safe_edit(q, history_text(), back_kb("more"))
     elif d == "probes":
-        await safe_edit(q, probe_detail_text(), back_kb("settings"))
+        await safe_edit(q, probe_detail_text(), back_kb("more"))
     elif d == "help":
-        await safe_edit(q, HELP_TEXT, back_kb("settings"))
+        await safe_edit(q, HELP_TEXT, back_kb("more"))
     elif d == "settings":
         await safe_edit(q, SETTINGS_TEXT, settings_kb())
-    elif d.startswith("s:"):
+    elif d.startswith("s:"):  # 开关
         key = d[2:]
         if key in ("check_gfw", "check_netflix"):
             ST.set(key, not getattr(CFG, key))
-        elif key == "nf_require":
-            ST.set(key, "originals" if CFG.nf_require == "full" else "full")
-        elif key in CYCLES:
-            ST.set(key, _next(getattr(CFG, key), CYCLES[key]))
+        await safe_edit(q, SETTINGS_TEXT, settings_kb())
+    elif d.startswith("v:"):  # 选择具体值
+        _, key, val = d.split(":", 2)
+        if key == "nf_require" and val in ("full", "originals"):
+            ST.set(key, val)
+        elif key in CHOICES and val.isdigit() and int(val) in CHOICES[key]:
+            ST.set(key, int(val))
             if key == "interval":
                 WAKE.set()
         await safe_edit(q, SETTINGS_TEXT, settings_kb())
@@ -1275,7 +1325,7 @@ async def post_init(app: Application):
     app.bot_data["monitor"] = asyncio.create_task(monitor_loop(app))
     await start_probe_server()
     await run_checks()
-    await notify(app, f"🚀 守护已启动 · v{__version__}\n\n{panel_text()}", markup=panel_kb())
+    await notify(app, f"🚀 <i>守护已启动 · v{__version__}</i>\n\n{panel_text()}", markup=panel_kb())
 
 
 async def post_shutdown(app: Application):
