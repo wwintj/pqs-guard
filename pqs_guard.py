@@ -34,7 +34,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-__version__ = "1.3.5"
+__version__ = "1.3.6"
 
 log = logging.getLogger("pqs-guard")
 
@@ -91,7 +91,7 @@ class Config:
         self.ip_wait = int(_env("IP_WAIT_TIMEOUT", "180"))
 
         self.cn_targets = _env_list(
-            "CN_TARGETS", "114.114.114.114:53,119.29.29.29:53,180.76.76.76:53,223.5.5.5:53")
+            "CN_TARGETS", "114.114.114.114:53,119.29.29.29:53")
         self.intl_targets = _env_list("INTL_TARGETS", "1.1.1.1:443,8.8.8.8:443,9.9.9.9:443")
 
         self.ddns_mode = _env("DDNS_MODE", "none").lower()  # none | cloudflare | url
@@ -1223,6 +1223,10 @@ async def post_shutdown(app: Application):
     t = app.bot_data.get("monitor")
     if t:
         t.cancel()
+        try:
+            await t  # 等它真正退出，避免日志里出现 "Task was destroyed but it is pending"
+        except (asyncio.CancelledError, Exception):
+            pass
     if PROBE_SERVER:
         PROBE_SERVER.close()
 
