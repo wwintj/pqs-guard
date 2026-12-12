@@ -349,8 +349,11 @@ open_firewall() {  # open_firewall 端口
     firewall-cmd --permanent --add-port="$1"/tcp >/dev/null && firewall-cmd --reload >/dev/null && green "✓ firewalld 已放行 $1/tcp"
   fi
   if command -v iptables >/dev/null; then
-    iptables -C INPUT -p tcp --dport "$1" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$1" -j ACCEPT 2>/dev/null || true
-    green "✓ iptables 已放行 $1/tcp（服务启动时也会自动维护）"
+    if iptables -C INPUT -p tcp --dport "$1" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$1" -j ACCEPT 2>/dev/null; then
+      green "✓ iptables 已放行 $1/tcp（服务启动时也会自动维护）"
+    else
+      yellow "⚠ iptables 放行 $1/tcp 失败，请手动放行"
+    fi
   fi
 }
 

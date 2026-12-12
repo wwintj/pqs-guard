@@ -34,7 +34,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-__version__ = "1.3.4"
+__version__ = "1.3.5"
 
 log = logging.getLogger("pqs-guard")
 
@@ -109,6 +109,8 @@ class Config:
         self.node_ports = [int(x) for x in _env_list("NODE_PORTS", "") if x.isdigit()]
         self.probe_stale = int(_env("PROBE_STALE", "600"))
         self.probe_grace = int(_env("PROBE_GRACE", "1200"))
+        # 探针全部失联时是否换 IP。默认否：家里断电/断网也会失联，整 IP 被墙已由服务器自身的被墙检测负责
+        self.probe_silent_change = _env_bool("PROBE_SILENT_CHANGE", False)
 
         self.state_file = Path(_env("STATE_FILE", "/var/lib/pqs-guard/state.json"))
 
@@ -168,6 +170,7 @@ class State:
         self.settings = {k: v for k, v in data.get("settings", {}).items() if k in TUNABLE}
         self.ddns_ip = data.get("ddns_ip")  # 最近一次确认 DDNS 已指向的 IP
         self.ddns_checked = 0.0  # 最近一次向 DDNS 服务确认的时间（不持久化，重启后先校对一次）
+        self.probes = data.get("probes", {})  # 探针最近一次上报，重启后恢复，避免面板短暂显示离线
 
     def apply_settings(self):
         """Telegram 里改过的设置覆盖配置文件里的值"""
@@ -185,7 +188,7 @@ class State:
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps({"auto": self.auto, "last_change": self.last_change,
                                        "settings": self.settings, "ddns_ip": self.ddns_ip,
-                                       "history": self.history[-100:]},
+                                       "probes": PROBES, "history": self.history[-100:]},
                                       ensure_ascii=False, indent=1))
             tmp.replace(self.path)
         except Exception as e:
@@ -234,31 +237,39 @@ async def get_public_ip():
 
 
 async def tcp_ok(target, timeout=3.0):
+    """TCP 连接耗时（毫秒），连不上返回 None"""
     host, port = target.rsplit(":", 1)
+    t0 = time.monotonic()
     try:
         _, w = await asyncio.wait_for(
             asyncio.open_connection(host, int(port), family=socket.AF_INET), timeout)
+        ms = round((time.monotonic() - t0) * 1000, 1)
         w.close()
         try:
             await w.wait_closed()
         except Exception:
             pass
-        return True
+        return ms
     except Exception:
-        return False
+        return None
 
 
 async def probe(targets, rounds):
-    res = {t: False for t in targets}
+    """多轮探测，返回 {target: 毫秒或 None}"""
+    res = {t: None for t in targets}
     for i in range(rounds):
-        pending = [t for t in targets if not res[t]]
+        pending = [t for t in targets if res[t] is None]
         if not pending:
             break
         if i:
             await asyncio.sleep(2)
-        for t, ok in zip(pending, await asyncio.gather(*(tcp_ok(t) for t in pending))):
-            res[t] = ok
+        for t, ms in zip(pending, await asyncio.gather(*(tcp_ok(t) for t in pending))):
+            res[t] = ms
     return res
+
+
+def _reach(d):
+    return sum(1 for v in d.values() if v is not None)
 
 
 async def check_gfw():
@@ -268,11 +279,14 @@ async def check_gfw():
     局限：只封端口 / 只做 SNI 阻断的情况探测不到，需要国内节点探测才能发现。
     """
     intl = await probe(CFG.intl_targets, 2)
-    if not any(intl.values()):
-        return {"state": "unknown", "detail": "国外目标也不通，疑似服务器网络故障，不判定"}
+    if not _reach(intl):
+        return {"state": "unknown", "detail": "国外目标也不通，疑似服务器网络故障，不判定", "intl": intl}
     cn = await probe(CFG.cn_targets, 3)
-    ok = sum(cn.values())
-    return {"state": "ok" if ok else "blocked", "detail": f"国内目标 {ok}/{len(cn)} 可达", "cn": cn}
+    ok = _reach(cn)
+    # cn / intl 里是每个目标的 TCP 连接耗时（毫秒）。国内目标耗时明显低于到大陆的正常延迟，
+    # 说明连到的可能是任播 DNS 的境外节点，没经过墙，这个目标对被墙判定没有意义
+    return {"state": "ok" if ok else "blocked", "detail": f"国内目标 {ok}/{len(cn)} 可达",
+            "cn": cn, "intl": intl}
 
 
 async def _nf_title(c, tid):
@@ -329,7 +343,7 @@ async def _skip():
 
 def _gfw_text(g):
     cn = g.get("cn") or {}
-    reach = f" · 国内 {sum(cn.values())}/{len(cn)} 可达" if cn else ""
+    reach = f" · 国内 {_reach(cn)}/{len(cn)} 可达" if cn else ""
     return {"ok": "✅ 正常", "blocked": "🚫 被墙", "unknown": "❔ 无法判断",
             "skip": "➖ 未启用"}[g["state"]] + reach
 
@@ -360,10 +374,12 @@ def fmt_report(r, ts=None):
     pv = probe_verdict()
     if g["state"] == "blocked":
         head = "🔴 IP 被墙"
-    elif pv["state"] in ("blocked", "silent"):
+    elif pv["state"] == "blocked":
         head = "🔴 国内连不上节点"
     elif n.get("ok") is False:
         head = "🟡 Netflix 不达标"
+    elif pv["state"] == "silent":
+        head = "🟠 探针全部失联"
     elif g["state"] == "unknown" or (n["state"] == "unknown"):
         head = "⚪ 部分检测失败"
     else:
@@ -555,11 +571,21 @@ async def verify_dns(ip, timeout=60):
 # 协议（HTTP，明文，靠 key 鉴权）：
 #   GET  /targets?key=K&name=N            → "IP PORT PORT ..."   探针据此知道要测哪个 IP 的哪些端口
 #   POST /report   key=K&name=N&ip=..&r=443:ok,8443:fail        探针上报结果
-# 被墙时探针根本连不上本服务器 → 所有探针同时失联，也是信号之一
+# 被墙时探针连不上本服务器 → 所有探针同时失联。但家里断电断网也会这样，默认只提醒（见 PROBE_SILENT_CHANGE）
 
 PROBES = {}  # name → {"t": ts, "ip": tested_ip, "results": {port: bool}, "src": remote_ip}
 PROBE_SERVER = None
 _PARTIAL_NOTIFIED = {}  # name → 上次通知时间，避免反复提醒
+
+
+def restore_probes(saved):
+    """从 state.json 恢复探针上报（JSON 会把端口号变成字符串，这里转回来）"""
+    for name, p in (saved or {}).items():
+        try:
+            PROBES[name] = {"t": float(p["t"]), "ip": p.get("ip", "?"), "src": p.get("src", "?"),
+                            "results": {int(k): bool(v) for k, v in p["results"].items()}}
+        except Exception:
+            continue
 
 
 def probe_status(name, now=None):
@@ -691,6 +717,7 @@ async def _probe_http(reader, writer):
                 PROBES[name] = {"t": time.time(), "ip": params.get("ip", "?")[:45],
                                 "results": results, "src": src}
                 log.info("探针 %s(%s) 上报: %s", name, src, results)
+                ST.save()
                 resp = _http_resp("200 OK", "ok\n")
         else:
             resp = _http_resp("404 Not Found", "not found")
@@ -753,7 +780,12 @@ async def change_ip(app, reason, manual=False):
                 log.warning("今日自动换 IP 已达上限")
                 return
 
-        old_ip = await get_public_ip()
+        old_ip = await get_public_ip() or (LAST or {}).get("r", {}).get("ip") or ST.ddns_ip
+        if not old_ip:
+            # 不知道旧 IP 就无法判断“换没换成”，而且本机大概率正在断网，不要冒险换
+            await notify(app, f"❌ 获取不到当前公网 IP，取消换 IP\n原因: {html.escape(reason)}",
+                         markup=panel_kb())
+            return
         await notify(app, f"🔄 <b>{html.escape(CFG.server_name)}</b> 开始换 IP\n"
                           f"原因: {html.escape(reason)}\n旧 IP: <code>{old_ip}</code>")
         try:
@@ -814,6 +846,18 @@ async def change_ip(app, reason, manual=False):
 
 # ───────────────────────────── 自动监控循环 ─────────────────────────────
 
+async def local_node_down():
+    """本机连不上的节点端口（x-ui / xray 没运行时，探针当然也连不上，换 IP 没用）"""
+    res = await asyncio.gather(*(tcp_ok(f"127.0.0.1:{p}", 2) for p in CFG.node_ports))
+    return [p for p, ms in zip(CFG.node_ports, res) if ms is None]
+
+
+async def notify_once(app, key, text, every=3600):
+    """同一类提醒每小时最多一次"""
+    if time.time() - _PARTIAL_NOTIFIED.get(key, 0) > every:
+        _PARTIAL_NOTIFIED[key] = time.time()
+        await notify(app, text, markup=panel_kb())
+
 async def monitor_loop(app):
     await asyncio.sleep(20)
     fails = {"gfw": 0, "nf": 0, "probe": 0}
@@ -831,25 +875,42 @@ async def monitor_loop(app):
                 fails["nf"] += 1
             elif n.get("ok") is True:
                 fails["nf"] = 0
-            # 探针：服务器自身网络异常（国外也不通）时不采信失联
-            if pv["state"] == "blocked" or (pv["state"] == "silent" and g["state"] != "unknown"):
+            # 探针：
+            #   blocked（探针能上报，但连不上节点端口）→ 先确认本机节点服务在运行，再算作只封端口
+            #   silent （全部失联）→ 默认只提醒；家里断电断网也会这样，整 IP 被墙交给服务器自身的被墙检测
+            node_down, probe_bad = [], False
+            if pv["state"] == "blocked":
+                node_down = await local_node_down()
+                probe_bad = not node_down
+            elif pv["state"] == "silent":
+                probe_bad = CFG.probe_silent_change and g["state"] != "unknown"
+            if probe_bad:
                 fails["probe"] += 1
-            elif pv["state"] in ("ok", "partial", "skip"):
+            elif pv["state"] not in ("grace", "wait"):
                 fails["probe"] = 0
             log.info("检测 ip=%s gfw=%s nf=%s probe=%s fails=%s",
                      r["ip"], g["state"], n["state"], pv["state"], fails)
+            if g.get("cn"):
+                log.info("国内目标耗时(ms) %s", g["cn"])
             try:
                 await ddns_watch(app, r["ip"])
             except Exception:
                 log.exception("DDNS 校对异常")
 
             if pv["state"] == "partial":
-                key = pv["detail"]
-                if time.time() - _PARTIAL_NOTIFIED.get(key, 0) > 3600:
-                    _PARTIAL_NOTIFIED[key] = time.time()
-                    await notify(app, f"⚠️ <b>线路提醒</b>（不换 IP）\n{html.escape(key)}\n"
-                                      f"只有部分地区连不上，通常是运营商线路问题，不是被墙。",
-                                 markup=panel_kb())
+                await notify_once(app, pv["detail"],
+                                  f"⚠️ <b>线路提醒</b>（不换 IP）\n{html.escape(pv['detail'])}\n"
+                                  f"只有部分地区连不上，通常是运营商线路问题，不是被墙。")
+            if node_down:
+                await notify_once(app, "node_down",
+                                  f"⚠️ <b>节点服务可能没在运行</b>（不换 IP）\n"
+                                  f"本机连不上端口 <code>{', '.join(map(str, node_down))}</code>，"
+                                  f"探针连不上是因为这个，换 IP 解决不了。请检查 x-ui / xray。")
+            if pv["state"] == "silent" and not CFG.probe_silent_change:
+                await notify_once(app, "silent",
+                                  f"⚠️ <b>家庭探针全部失联</b>（不换 IP）\n"
+                                  f"可能是家里断电、断网或探针容器停了。"
+                                  f"服务器自身被墙检测：{_gfw_text(g)}")
 
             reason = None
             if fails["gfw"] >= CFG.fail_threshold:
@@ -1203,6 +1264,7 @@ def main():
 
     ST = State(CFG.state_file, CFG.auto_default)
     ST.apply_settings()
+    restore_probes(ST.probes)
     app = (Application.builder().token(CFG.tg_token).concurrent_updates(True)
            .post_init(post_init).post_shutdown(post_shutdown).build())
     register_handlers(app)
