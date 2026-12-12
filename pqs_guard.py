@@ -34,7 +34,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-__version__ = "1.3.8"
+__version__ = "1.3.9"
 
 log = logging.getLogger("pqs-guard")
 
@@ -152,6 +152,7 @@ CFG = None  # type: Config
 # ───────────────────────────── 状态持久化 ─────────────────────────────
 
 TUNABLE = ("check_gfw", "check_netflix", "nf_require", "interval", "fail_threshold", "max_per_day")
+DEFAULTS = {}  # 配置文件里的原始值，用于「恢复默认」（启动时在应用 Telegram 设置之前记下）
 
 
 class State:
@@ -174,12 +175,23 @@ class State:
 
     def apply_settings(self):
         """Telegram 里改过的设置覆盖配置文件里的值"""
+        DEFAULTS.update({k: getattr(CFG, k) for k in TUNABLE})
         for k, v in self.settings.items():
             setattr(CFG, k, v)
 
     def set(self, key, value):
-        self.settings[key] = value
+        # 改回和配置文件一样的值时不再算「覆盖」
+        if key in DEFAULTS and DEFAULTS[key] == value:
+            self.settings.pop(key, None)
+        else:
+            self.settings[key] = value
         setattr(CFG, key, value)
+        self.save()
+
+    def reset_settings(self):
+        self.settings.clear()
+        for k, v in DEFAULTS.items():
+            setattr(CFG, k, v)
         self.save()
 
     def save(self):
@@ -448,6 +460,8 @@ def fmt_report(r, ts=None):
     auto, man = ST.today_count("auto"), ST.today_count("manual")
     foot = (f"🤖 自动守护 {'开' if ST.auto else '关'} · 今日 {auto}/{CFG.max_per_day}"
             + (f" · 手动 {man}" if man else "") + f" · {when} 更新")
+    if ST.auto and no_checks_enabled():
+        foot = f"🤖 自动守护 开 · ⚠️ 没有启用任何检测，不会自动换 IP · {when}"
     return f"{dot} <b>{html.escape(CFG.server_name)}</b>　{head}\n{card(lines)}\n<i>{foot}</i>"
 
 
@@ -921,6 +935,15 @@ async def change_ip(app, reason, manual=False):
 
 # ───────────────────────────── 自动监控循环 ─────────────────────────────
 
+def nf_threshold():
+    """奈飞检测偶尔会抽风，比被墙多算一次才换"""
+    return CFG.fail_threshold + 1
+
+
+def no_checks_enabled():
+    return not (CFG.check_gfw or CFG.check_netflix or CFG.probes_enabled)
+
+
 async def local_node_down():
     """本机连不上的节点端口（x-ui / xray 没运行时，探针当然也连不上，换 IP 没用）"""
     res = await asyncio.gather(*(tcp_ok(f"127.0.0.1:{p}", 2) for p in CFG.node_ports))
@@ -943,6 +966,7 @@ async def monitor_loop(app):
     await asyncio.sleep(20)
     fails = {"gfw": 0, "nf": 0, "probe": 0}
     limit_warned = ""
+    probe_seen = 0.0  # 已经计过数的最新一次探针上报时间，同一条上报只算一次
     while True:
         try:
             r = await run_checks()
@@ -962,11 +986,19 @@ async def monitor_loop(app):
             node_down, probe_bad = [], False
             if pv["state"] == "blocked":
                 node_down = await local_node_down()
-                probe_bad = not node_down
+                # 探针每 3 分钟才报一次，服务器可能在两次上报之间检测好几轮。
+                # 只有收到新上报才计数，否则一次「连不上」会被当成「连续多次」
+                newest = max((p["t"] for p in PROBES.values()), default=0.0)
+                if not node_down and newest > probe_seen:
+                    probe_bad, probe_seen = True, newest
+                elif not node_down:
+                    probe_bad = None  # 没有新上报：不加也不清零
             elif pv["state"] == "silent":
                 probe_bad = CFG.probe_silent_change and g["state"] != "unknown"
             if probe_bad:
                 fails["probe"] += 1
+            elif probe_bad is None:
+                pass
             elif pv["state"] not in ("grace", "wait"):
                 fails["probe"] = 0
             log.info("检测 ip=%s gfw=%s nf=%s probe=%s fails=%s",
@@ -999,7 +1031,7 @@ async def monitor_loop(app):
             elif fails["probe"] >= CFG.fail_threshold:
                 reason = (f"家庭探针{pv['detail']}（连续 {fails['probe']} 次）" if pv["state"] == "silent"
                           else f"国内连不上节点端口：{pv['detail']}（连续 {fails['probe']} 次）")
-            elif fails["nf"] >= CFG.fail_threshold:
+            elif fails["nf"] >= nf_threshold():
                 reason = f"Netflix 不达标：{n['detail']}"
 
             if reason:
@@ -1036,9 +1068,9 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,  # 
 
 B = InlineKeyboardButton
 PANEL_BTN = "🏠 控制面板"
-CHOICES = {  # 设置页里直接摆出来的选项
+CHOICES = {  # 设置页里直接摆出来的选项（配置文件里的值不在列表里时会自动加进去）
     "interval": [180, 300, 600, 900, 1800],
-    "fail_threshold": [1, 2, 3, 5],
+    "fail_threshold": [2, 3, 5],  # 不提供 1 次：偶发抖动一次就换 IP 风险太大
     "max_per_day": [3, 5, 8, 12, 20],
 }
 UNIT = {"interval": lambda v: f"{v // 60}分", "fail_threshold": lambda v: f"{v}次",
@@ -1083,22 +1115,26 @@ def settings_kb():
 
     def pick(key):
         cur = getattr(CFG, key)
+        opts = sorted(set(CHOICES[key]) | {cur})
         return [B(f"•{UNIT[key](v)}•" if v == cur else UNIT[key](v), callback_data=f"v:{key}:{v}")
-                for v in CHOICES[key]]
+                for v in opts]
 
     tick = lambda b: "✅" if b else "⬜"  # noqa: E731
     full = CFG.nf_require == "full"
-    return InlineKeyboardMarkup([
-        hdr("检测项目"),
-        [B(f"{tick(CFG.check_gfw)} 被墙检测", callback_data="s:check_gfw"),
-         B(f"{tick(CFG.check_netflix)} 奈飞检测", callback_data="s:check_netflix")],
-        [B("•全解锁•" if full else "全解锁", callback_data="v:nf_require:full"),
-         B("•仅自制剧•" if not full else "仅自制剧", callback_data="v:nf_require:originals")],
-        hdr("多久检测一次"), pick("interval"),
-        hdr("连续失败几次才换"), pick("fail_threshold"),
-        hdr("每天最多自动换"), pick("max_per_day"),
-        [B("◀️ 返回", callback_data="more")],
-    ])
+    rows = [hdr("检测项目"),
+            [B(f"{tick(CFG.check_gfw)} 被墙检测", callback_data="s:check_gfw"),
+             B(f"{tick(CFG.check_netflix)} 奈飞检测", callback_data="s:check_netflix")]]
+    if CFG.check_netflix:  # 奈飞检测关掉时，解锁要求没意义，不显示
+        rows.append([B("•全解锁•" if full else "全解锁", callback_data="v:nf_require:full"),
+                     B("•仅自制剧•" if not full else "仅自制剧", callback_data="v:nf_require:originals")])
+    rows += [hdr("多久检测一次"), pick("interval"),
+             hdr("连续失败几次才换"), pick("fail_threshold"),
+             hdr("每天最多自动换"), pick("max_per_day")]
+    last = [B("◀️ 返回", callback_data="more")]
+    if ST.settings:  # 在 Telegram 里改过才显示
+        last.insert(0, B("↩️ 恢复默认", callback_data="reset"))
+    rows.append(last)
+    return InlineKeyboardMarkup(rows)
 
 
 def panel_text():
@@ -1108,9 +1144,29 @@ def panel_text():
 
 
 MORE_TEXT = "📂 <b>更多</b>\n<i>换 IP 记录、探针、DDNS 和各项设置</i>"
-SETTINGS_TEXT = ("⚙️ <b>设置</b>\n"
-                 "<blockquote>点按钮立即生效，永久保存\n• 两边带点的是当前值</blockquote>\n"
-                 "<i>奈飞「全解锁」= 能看非自制剧 · 手动换 IP 不受每日上限限制</i>")
+
+
+def _mins(sec):
+    return f"{sec // 60} 分钟" if sec < 3600 else f"{sec / 3600:g} 小时"
+
+
+def settings_text():
+    """顶部卡片列出当前设置，并算出「被墙后多久换 IP」，跟着选择实时变"""
+    fail = f"连续 {CFG.fail_threshold} 次才换" + (f"（奈飞 {nf_threshold()} 次）" if CFG.check_netflix else "")
+    lines = [row("⏱️", "间隔", f"每 {_mins(CFG.interval)}检测"),
+             row("🔁", "失败", fail),
+             row("📅", "上限", f"每天最多自动换 {CFG.max_per_day} 次")]
+    if no_checks_enabled():
+        lines.append(row("⚠️", "提醒", "没有启用任何检测，不会自动换 IP"))
+    elif CFG.check_gfw:
+        lines.append(row("⏰", "预计", f"被墙后约 {_mins(CFG.interval * CFG.fail_threshold)}自动换 IP"))
+    else:
+        lines.append(row("⏰", "预计", "被墙检测已关闭"))
+    tip = "点按钮立即生效 · 手动换 IP 不受上限限制"
+    if ST.settings:
+        tip += " · 这里的设置优先于配置文件"
+    return f"⚙️ <b>设置</b>\n{card(lines)}\n<i>{tip}</i>"
+
 
 HELP_TEXT = (
     "❓ <b>说明</b>\n"
@@ -1237,7 +1293,7 @@ async def cmd_ddns(update: Update, ctx):
 
 @authorized
 async def cmd_settings(update: Update, ctx):
-    await update.effective_message.reply_text(SETTINGS_TEXT, parse_mode="HTML", reply_markup=settings_kb())
+    await update.effective_message.reply_text(settings_text(), parse_mode="HTML", reply_markup=settings_kb())
 
 
 def confirm_text():
@@ -1259,6 +1315,12 @@ async def on_button(update: Update, ctx):
         return
     if d == "noop":  # 设置页的分组小标题
         await q.answer()
+        return
+    if d == "reset":  # 清掉 Telegram 里改过的设置，回到配置文件的值（每个按钮只能 answer 一次，所以单独处理）
+        ST.reset_settings()
+        WAKE.set()
+        await q.answer("已恢复为配置文件里的设置")
+        await safe_edit(q, settings_text(), settings_kb())
         return
     await q.answer()
 
@@ -1289,21 +1351,21 @@ async def on_button(update: Update, ctx):
     elif d == "help":
         await safe_edit(q, HELP_TEXT, back_kb("more"))
     elif d == "settings":
-        await safe_edit(q, SETTINGS_TEXT, settings_kb())
+        await safe_edit(q, settings_text(), settings_kb())
     elif d.startswith("s:"):  # 开关
         key = d[2:]
         if key in ("check_gfw", "check_netflix"):
             ST.set(key, not getattr(CFG, key))
-        await safe_edit(q, SETTINGS_TEXT, settings_kb())
+        await safe_edit(q, settings_text(), settings_kb())
     elif d.startswith("v:"):  # 选择具体值
         _, key, val = d.split(":", 2)
         if key == "nf_require" and val in ("full", "originals"):
             ST.set(key, val)
-        elif key in CHOICES and val.isdigit() and int(val) in CHOICES[key]:
+        elif key in CHOICES and val.isdigit() and int(val) in set(CHOICES[key]) | {getattr(CFG, key)}:
             ST.set(key, int(val))
             if key == "interval":
                 WAKE.set()
-        await safe_edit(q, SETTINGS_TEXT, settings_kb())
+        await safe_edit(q, settings_text(), settings_kb())
 
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
