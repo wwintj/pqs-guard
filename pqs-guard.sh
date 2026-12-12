@@ -368,7 +368,8 @@ do_probe() {
   echo
   echo "================ 家庭探针 ================"
   echo "探针放在你国内常开的设备上，定时连接本机的节点端口并上报，"
-  echo "能发现「只封端口」和线路问题；全部探针连不上才判定被墙。"
+  echo "能发现「只封端口」和线路问题。探针全部失联默认只提醒，不换 IP。"
+  echo "每台服务器密钥不同，同一台家里设备要给每台服务器各跑一个探针。"
   echo
   if [ "$cur_port" != 0 ]; then
     echo " 当前：端口 $cur_port，探针 ${cur_names:-无}，节点端口 ${cur_ports:-无}"
@@ -378,7 +379,7 @@ do_probe() {
     echo "  0) 返回"
     ask v "请选择" 1
     case "$v" in
-      1) ensure_probe_key; show_probe_install "$cur_port" "$cur_key" "$cur_names"; return ;;
+      1) ensure_probe_key && start_service; show_probe_install "$cur_port" "$cur_key" "$cur_names"; return ;;
       2) ;;
       3) set_conf PROBE_PORT 0; start_service; green "探针功能已关闭"; return ;;
       *) return ;;
@@ -401,20 +402,21 @@ do_probe() {
   [[ "$v" =~ ^[0-9]+$ ]] || die "端口必须是数字"
   set_conf PROBE_PORT "$v"; cur_port=$v
 
-  ensure_probe_key
+  ensure_probe_key || true
 
   open_firewall "$cur_port"
   start_service
   show_probe_install "$cur_port" "$cur_key" "$cur_names"
 }
 
-ensure_probe_key() {  # 没有密钥就生成一个（head 放在管道最前面，避免 pipefail 下 SIGPIPE 让脚本中途退出）
-  [ -n "$cur_key" ] && return
+ensure_probe_key() {  # 没有密钥就生成一个；生成了返回 0，已有返回 1。不在这里重启服务，避免连续重启两次
+  # （head 放在管道最前面，避免 pipefail 下 SIGPIPE 让脚本中途退出）
+  [ -n "$cur_key" ] && return 1
   cur_key=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
   [ -n "$cur_key" ] || die "生成探针密钥失败"
   set_conf PROBE_KEY "$cur_key"
-  yellow "已生成探针密钥并写入配置，重启服务使其生效"
-  start_service
+  yellow "已生成探针密钥并写入配置"
+  return 0
 }
 
 show_probe_install() {  # show_probe_install 端口 密钥 名称列表
@@ -438,14 +440,21 @@ show_probe_install() {  # show_probe_install 端口 密钥 名称列表
   echo "3) 先手动跑一次看输出，应显示「已上报」。然后在 Telegram：⚙️ 更多 → 🏠 探针状态 查看。"
   echo
   echo "---- 或者用 Docker（unraid 推荐，开机自启、自动重连）----"
-  local i=0
+  # 容器名带上服务器标识，同一台设备给多台服务器各跑一个探针时不会撞名
+  local tag; tag=$(printf '%s' "${host%%.*}" | tr -c 'a-zA-Z0-9-' '-' | tr 'A-Z' 'a-z')
+  [[ "$host" =~ ^[0-9.]+$ ]] && tag=$(printf '%s' "$host" | tr '.' '-')
+  echo "   # 第一行建一个探针专用网络（已存在会忽略）。网关是旁路由时可只让这个网络走主路由，见 README"
+  echo "   docker network create --subnet 172.30.0.0/24 pqs-probe 2>/dev/null"
+  local i=0 cname first=""
   for name in "${arr[@]}"; do
     i=$((i+1))
-    echo "   [$name]  docker run -d --name pqs-probe-$i --restart unless-stopped \\"
+    cname="pqs-probe-$tag"; [ ${#arr[@]} -gt 1 ] && cname="pqs-probe-$tag-$i"
+    first=${first:-$cname}
+    echo "   [$name]  docker run -d --name $cname --restart unless-stopped --network pqs-probe \\"
     echo "             -e PROBE_NAME=$name -e PROBE_SERVER=$host -e PROBE_PORT=$port -e PROBE_KEY=$key \\"
     echo "             ghcr.io/${REPO}/probe:latest"
   done
-  echo "   看日志: docker logs -f pqs-probe-1"
+  echo "   看日志: docker logs -f $first"
   echo
   echo "   详细步骤见 https://github.com/${REPO}#家庭探针"
   echo "================================================================="
